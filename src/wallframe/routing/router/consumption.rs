@@ -27,6 +27,12 @@ impl Inner {
         true
     }
 
+    pub(super) fn is_web_renderer(&self, renderer_id: &str) -> bool {
+        self.renderer_slots
+            .get(renderer_id)
+            .is_some_and(|slot| slot.spawn_request.wp_type == "web")
+    }
+
     pub(super) fn has_frame_demand(&self, link: &Link) -> bool {
         link.enabled
             && self.displays.get(&link.display_id).is_some_and(|state| {

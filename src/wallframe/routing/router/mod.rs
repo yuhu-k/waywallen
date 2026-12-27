@@ -3767,8 +3767,20 @@ impl Router {
                 } else {
                     "ref-count"
                 };
+                let is_web = inner.is_web_renderer(&rid);
                 match (previous_state, target_state) {
                     (RendererActivity::Playing, RendererActivity::Paused) => {
+                        if is_web {
+                            out.push((
+                                rid.clone(),
+                                ControlMsg::Mute {
+                                    transition: ControlTransition {
+                                        fade_ms: audio_fade_ms,
+                                    },
+                                },
+                                pause_cause,
+                            ));
+                        }
                         out.push((
                             rid,
                             ControlMsg::Pause {
@@ -3791,15 +3803,36 @@ impl Router {
                         ));
                     }
                     (RendererActivity::Paused, RendererActivity::Playing) => {
-                        out.push((
-                            rid,
-                            ControlMsg::Play {
-                                transition: ControlTransition {
-                                    fade_ms: audio_fade_ms,
+                        if is_web {
+                            out.push((
+                                rid.clone(),
+                                ControlMsg::Play {
+                                    transition: ControlTransition {
+                                        fade_ms: audio_fade_ms,
+                                    },
                                 },
-                            },
-                            clear_cause,
-                        ));
+                                clear_cause,
+                            ));
+                            out.push((
+                                rid,
+                                ControlMsg::Unmute {
+                                    transition: ControlTransition {
+                                        fade_ms: audio_fade_ms,
+                                    },
+                                },
+                                clear_cause,
+                            ));
+                        } else {
+                            out.push((
+                                rid,
+                                ControlMsg::Play {
+                                    transition: ControlTransition {
+                                        fade_ms: audio_fade_ms,
+                                    },
+                                },
+                                clear_cause,
+                            ));
+                        }
                     }
                     (RendererActivity::Muted, RendererActivity::Playing) => {
                         out.push((
@@ -3829,20 +3862,30 @@ impl Router {
                         ));
                     }
                     (RendererActivity::Muted, RendererActivity::Paused) => {
-                        out.push((
-                            rid.clone(),
-                            ControlMsg::Pause {
-                                transition: ControlTransition { fade_ms: 0 },
-                            },
-                            pause_cause,
-                        ));
-                        out.push((
-                            rid,
-                            ControlMsg::Unmute {
-                                transition: ControlTransition { fade_ms: 0 },
-                            },
-                            "state-switch",
-                        ));
+                        if is_web {
+                            out.push((
+                                rid,
+                                ControlMsg::Pause {
+                                    transition: ControlTransition { fade_ms: 0 },
+                                },
+                                pause_cause,
+                            ));
+                        } else {
+                            out.push((
+                                rid.clone(),
+                                ControlMsg::Pause {
+                                    transition: ControlTransition { fade_ms: 0 },
+                                },
+                                pause_cause,
+                            ));
+                            out.push((
+                                rid,
+                                ControlMsg::Unmute {
+                                    transition: ControlTransition { fade_ms: 0 },
+                                },
+                                "state-switch",
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -9246,6 +9289,86 @@ mod tests {
         assert_eq!(
             got,
             vec![("mute", 640), ("pause", 0), ("unmute", 0), ("play", 640)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_replay_web_pause_mutes_and_unmutes_audio() {
+        let mgr = Arc::new(RendererManager::new_default());
+        let router = Router::new(mgr.clone());
+        let settings = settings_with_auto_replay(auto_replay(&[
+            (AutoCondition::Focused, AutoAction::Mute),
+            (AutoCondition::Fullscreen, AutoAction::Pause),
+        ]))
+        .await;
+        settings.update(|s| {
+            s.global.audio_fade_ms = 500;
+        });
+        router.attach_settings(settings);
+
+        let (r, peer, _records) =
+            RendererHandle::test_stub_with_peer_and_frame_records("r-web", "web");
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        mgr.register_test_handle(r.clone()).await;
+        router.register_renderer(r.clone()).await;
+        let mut h = router.register_display(reg("HDMI-A-1", 1920, 1080)).await;
+        publish_initial_test_frame(&router, &r, &mut h).await;
+        drain_renderer_controls(&peer);
+
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while got.len() < 8 {
+                let (msg, _fds) =
+                    crate::wallframe::ipc::uds::recv_control(&peer).expect("recv control");
+                match msg {
+                    ControlMsg::Pause { transition } => got.push(("pause", transition.fade_ms)),
+                    ControlMsg::Play { transition } => got.push(("play", transition.fade_ms)),
+                    ControlMsg::Mute { transition } => got.push(("mute", transition.fade_ms)),
+                    ControlMsg::Unmute { transition } => got.push(("unmute", transition.fade_ms)),
+                    _ => {}
+                }
+            }
+            got
+        });
+
+        router
+            .update_display_window_state(h.id, ar::FLAG_NON_MINIMIZED | ar::FLAG_FULLSCREEN)
+            .await;
+        assert!(router.is_paused("r-web").await);
+
+        router
+            .update_display_window_state(h.id, ar::FLAG_NON_MINIMIZED)
+            .await;
+        assert!(!router.is_paused("r-web").await);
+        assert!(!router.is_muted("r-web").await);
+
+        router
+            .update_display_window_state(h.id, ar::FLAG_NON_MINIMIZED | ar::FLAG_ACTIVE)
+            .await;
+        assert!(router.is_muted("r-web").await);
+        router
+            .update_display_window_state(h.id, ar::FLAG_NON_MINIMIZED | ar::FLAG_FULLSCREEN)
+            .await;
+        assert!(router.is_paused("r-web").await);
+
+        router
+            .update_display_window_state(h.id, ar::FLAG_NON_MINIMIZED)
+            .await;
+        assert!(!router.is_paused("r-web").await);
+
+        let got = reader.join().expect("reader joined");
+        assert_eq!(
+            got,
+            vec![
+                ("mute", 500),
+                ("pause", 500),
+                ("play", 500),
+                ("unmute", 500),
+                ("mute", 500),
+                ("pause", 0),
+                ("play", 500),
+                ("unmute", 500),
+            ]
         );
     }
 
