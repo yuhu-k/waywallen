@@ -807,6 +807,11 @@ auto run_window(WindowOptions options) -> int {
             apply.get()->submit(daemon->ready_session(), id, rstd::move(request).unwrap());
         }
     };
+    struct CardClickStamp {
+        String id;
+        Option<rstd::time::Instant> at;
+    };
+    auto last_card_click = rstd::rc::make_rc<CardClickStamp>(CardClickStamp {});
     const auto no_page_action = mat::ClickAction { [] {} };
     auto composition = cx::Composition::create(session, root).unwrap();
     if (composition
@@ -837,9 +842,57 @@ auto run_window(WindowOptions options) -> int {
                                                } },
                                                .scan_pending = scan_pending.value(),
                                                .open = rstd::rc::make_rc<OpenWallpaper>(
-                                                           [detail, refresh_renderers](LibrarySnapshot::Row row) mutable {
+                                                           [detail,
+                                                            refresh_renderers,
+                                                            last_card_click,
+                                                            quick_submit = submit,
+                                                            latest_targets = targets.value(),
+                                                            latest_selection = target_selection.value(),
+                                                            latest_renderers = renderer_plugins.value(),
+                                                            window_notices](LibrarySnapshot::Row row) mutable {
+                                                               const auto now = rstd::time::Instant::now();
+                                                               bool is_double_click = false;
+                                                               {
+                                                                   auto *stamp = last_card_click.get();
+                                                                   if (stamp->at && stamp->id.as_str() == row->id.as_str() &&
+                                                                       now - *stamp->at <= rstd::time::Duration::from_millis(u64(400))) {
+                                                                       is_double_click = true;
+                                                                       stamp->id = {};
+                                                                       stamp->at = None();
+                                                                   } else {
+                                                                       stamp->id = row->id.clone();
+                                                                       stamp->at = Some(rstd::time::Instant(now));
+                                                                   }
+                                                               }
                                                                refresh_renderers();
-                                                               detail.get()->open(rstd::move(row));
+                                                               detail.get()->open(row.clone());
+                                                               if (!is_double_click)
+                                                                   return;
+                                                               const auto topology_state = vui::state::read(latest_targets);
+                                                               const auto selection_state = vui::state::read(latest_selection);
+                                                               const auto renderers_state = vui::state::read(latest_renderers);
+                                                               if (!topology_state || !selection_state || !renderers_state)
+                                                                   return;
+                                                               const auto &topology = *topology_state->value();
+                                                               const auto &plugins = *renderers_state->value();
+                                                               const bool portal = topology.displays_known && topology.displays.is_empty() &&
+                                                                                   row->wp_type.as_str() == "image"_str;
+                                                               if (!portal && (topology.displays.is_empty() || plugins.phase != RendererPluginsPhase::Loaded))
+                                                                   return;
+                                                               const auto reconciled = selection_state->value().reconciled(topology);
+                                                               quick_submit(ApplyIntent {
+                                                                   .wallpaper_id = row->id.clone(),
+                                                                   .all = reconciled.all,
+                                                                   .portal = portal,
+                                                                   .target_keys = reconciled.keys.clone(),
+                                                                   .renderer_name = portal
+                                                                                        ? String {}
+                                                                                        : String::make(selected_apply_renderer(plugins, row->wp_type.as_str(), ""_str)),
+                                                                   .wallpaper_type = row->wp_type.clone(),
+                                                                   .renderer_plugins = renderers_state->value().clone(),
+                                                               });
+                                                               const auto title = row->name.is_empty() ? row->id.as_str() : row->name.as_str();
+                                                               (void)window_notices.show({ .message = rstd::format("Applied: {}", title) });
                                                            })
                                                            .to_const(),
                                                .detail = {
