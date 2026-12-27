@@ -66,6 +66,9 @@ void ww_pulse_playback_observer_close(ww_pulse_playback_observer_t* observer);
  * update (1) is distinct from no change (0). The caller clears the list. */
 int ww_pulse_playback_observer_take_snapshot(ww_pulse_playback_observer_t* observer,
                                              ww_pulse_playback_list_t* streams);
+void ww_pulse_playback_observer_stream_audio_level(ww_pulse_playback_observer_t* observer,
+                                                   uint32_t sink_input_index,
+                                                   int* has_audio_level, int* audible);
 int    ww_pulse_playback_observer_failed(ww_pulse_playback_observer_t* observer, char* error,
                                          size_t error_capacity);
 

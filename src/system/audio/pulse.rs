@@ -36,6 +36,12 @@ unsafe extern "C" {
         observer: *mut c_void,
         streams: *mut RawPlaybackList,
     ) -> c_int;
+    fn ww_pulse_playback_observer_stream_audio_level(
+        observer: *mut c_void,
+        sink_input_index: u32,
+        has_audio_level: *mut c_int,
+        audible: *mut c_int,
+    );
     fn ww_pulse_playback_observer_failed(
         observer: *mut c_void,
         error: *mut c_char,
@@ -136,6 +142,8 @@ impl RawPlaybackList {
                 corked: stream.corked,
                 muted: stream.muted,
                 has_nonzero_volume: stream.has_nonzero_volume,
+                has_audio_level: 0,
+                audible: 0,
                 info: PlaybackStreamInfo {
                     application_id: property(stream.application_id),
                     application_name: property(stream.application_name),
@@ -164,6 +172,8 @@ pub struct PulsePlaybackStream {
     pub corked: c_int,
     pub muted: c_int,
     pub has_nonzero_volume: c_int,
+    pub has_audio_level: c_int,
+    pub audible: c_int,
     pub info: PlaybackStreamInfo,
 }
 
@@ -333,6 +343,20 @@ impl PulsePlaybackObserver {
             unsafe { ww_pulse_playback_observer_take_snapshot(self.handle.as_ptr(), &mut list) };
         if updated != 0 {
             self.streams = list.into_streams();
+        }
+        for stream in &mut self.streams {
+            let mut has_audio_level = 0;
+            let mut audible = 0;
+            unsafe {
+                ww_pulse_playback_observer_stream_audio_level(
+                    self.handle.as_ptr(),
+                    stream.index,
+                    &mut has_audio_level,
+                    &mut audible,
+                );
+            }
+            stream.has_audio_level = has_audio_level;
+            stream.audible = audible;
         }
         Ok(&self.streams)
     }

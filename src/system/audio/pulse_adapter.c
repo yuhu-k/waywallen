@@ -10,10 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-#define WW_PULSE_SONAME        "libpulse.so.0"
-#define WW_PULSE_RING_FRAMES   (48000u * 2u)
-#define WW_PULSE_NAME_CAPACITY 512u
+#define WW_PULSE_SONAME           "libpulse.so.0"
+#define WW_PULSE_RING_FRAMES      (48000u * 2u)
+#define WW_PULSE_NAME_CAPACITY    512u
+#define WW_PEAK_AUDIBLE_THRESHOLD 0.0005f
+#define WW_PEAK_SILENCE_HOLD_NS   800000000ULL
 
 struct pulse_api {
     __typeof__(&pa_threaded_mainloop_new)            threaded_mainloop_new;
@@ -46,6 +49,7 @@ struct pulse_api {
     __typeof__(&pa_stream_new)                       stream_new;
     __typeof__(&pa_stream_set_state_callback)        stream_set_state_callback;
     __typeof__(&pa_stream_set_read_callback)         stream_set_read_callback;
+    __typeof__(&pa_stream_set_monitor_stream)        stream_set_monitor_stream;
     __typeof__(&pa_stream_connect_record)            stream_connect_record;
     __typeof__(&pa_stream_get_state)                 stream_get_state;
     __typeof__(&pa_stream_get_sample_spec)           stream_get_sample_spec;
@@ -93,6 +97,15 @@ struct ww_pulse_capture {
     int  query_using_preferred;
 };
 
+typedef struct peak_monitor {
+    ww_pulse_playback_observer_t* owner;
+    uint32_t                      sink_input_index;
+    pa_stream*                    stream;
+    int                           has_samples;
+    uint64_t                      last_audible_ns;
+    int                           dead;
+} peak_monitor_t;
+
 struct ww_pulse_playback_observer {
     void*                 library;
     struct pulse_api      api;
@@ -103,6 +116,12 @@ struct ww_pulse_playback_observer {
     pthread_mutex_t          state_mutex;
     ww_pulse_playback_list_t streams;
     ww_pulse_playback_list_t resync_streams;
+    uint32_t*                resync_monitor_indices;
+    size_t                   resync_monitor_count;
+    size_t                   resync_monitor_capacity;
+    peak_monitor_t**         monitors;
+    size_t                   monitor_count;
+    size_t                   monitor_capacity;
     int                      updated;
     int                      resync_pending;
     int                      resync_dirty;
@@ -191,6 +210,16 @@ static int load_api(void** target_library, struct pulse_api* target_api, int obs
     if (observer) {
         LOAD(context_get_sink_input_info_list, pa_context_get_sink_input_info_list);
         LOAD(proplist_gets, pa_proplist_gets);
+        LOAD_OPTIONAL(stream_new, pa_stream_new);
+        LOAD_OPTIONAL(stream_set_state_callback, pa_stream_set_state_callback);
+        LOAD_OPTIONAL(stream_set_read_callback, pa_stream_set_read_callback);
+        LOAD_OPTIONAL(stream_set_monitor_stream, pa_stream_set_monitor_stream);
+        LOAD_OPTIONAL(stream_connect_record, pa_stream_connect_record);
+        LOAD_OPTIONAL(stream_get_state, pa_stream_get_state);
+        LOAD_OPTIONAL(stream_peek, pa_stream_peek);
+        LOAD_OPTIONAL(stream_drop, pa_stream_drop);
+        LOAD_OPTIONAL(stream_disconnect, pa_stream_disconnect);
+        LOAD_OPTIONAL(stream_unref, pa_stream_unref);
     } else {
         LOAD(context_get_server_info, pa_context_get_server_info);
         LOAD(context_get_sink_info_by_name, pa_context_get_sink_info_by_name);
@@ -769,17 +798,229 @@ failed:
     return -1;
 }
 
+static uint64_t observer_monotonic_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int observer_has_peak_api(const ww_pulse_playback_observer_t* self) {
+    return self->api.stream_new && self->api.stream_set_state_callback &&
+           self->api.stream_set_read_callback && self->api.stream_set_monitor_stream &&
+           self->api.stream_connect_record && self->api.stream_get_state &&
+           self->api.stream_peek && self->api.stream_drop &&
+           self->api.stream_disconnect && self->api.stream_unref;
+}
+
+static int playback_is_waywallen_renderer(ww_pulse_playback_observer_t* self,
+                                          const pa_sink_input_info*     info) {
+    if (! info->proplist) return 0;
+    const char* app_id = self->api.proplist_gets(info->proplist, PA_PROP_APPLICATION_ID);
+    return app_id && strcmp(app_id, "org.waywallen.renderer") == 0;
+}
+
+static void peak_monitor_destroy_stream_locked(ww_pulse_playback_observer_t* self,
+                                               peak_monitor_t*               mon) {
+    if (! mon) return;
+    if (mon->stream) {
+        self->api.stream_set_read_callback(mon->stream, NULL, NULL);
+        self->api.stream_set_state_callback(mon->stream, NULL, NULL);
+        self->api.stream_disconnect(mon->stream);
+        self->api.stream_unref(mon->stream);
+        mon->stream = NULL;
+    }
+    free(mon);
+}
+
+static void on_peak_read(pa_stream* stream, size_t bytes, void* userdata) {
+    (void)bytes;
+    peak_monitor_t*               mon  = userdata;
+    ww_pulse_playback_observer_t* self = mon->owner;
+    const void*                   data = NULL;
+    size_t                        size = 0;
+    if (self->api.stream_peek(stream, &data, &size) < 0) return;
+    if (size == 0) return;
+
+    int audible_now = 0;
+    if (data && size >= sizeof(float)) {
+        const float* samples = (const float*)data;
+        const size_t count   = size / sizeof(float);
+        for (size_t i = 0; i < count; ++i) {
+            const float v = samples[i] < 0.0f ? -samples[i] : samples[i];
+            if (v > WW_PEAK_AUDIBLE_THRESHOLD) {
+                audible_now = 1;
+                break;
+            }
+        }
+    }
+    self->api.stream_drop(stream);
+
+    const uint64_t now = audible_now ? observer_monotonic_now_ns() : 0;
+    pthread_mutex_lock(&self->state_mutex);
+    mon->has_samples = 1;
+    if (audible_now) mon->last_audible_ns = now;
+    pthread_mutex_unlock(&self->state_mutex);
+}
+
+static void on_peak_state(pa_stream* stream, void* userdata) {
+    peak_monitor_t*               mon   = userdata;
+    ww_pulse_playback_observer_t* self  = mon->owner;
+    const pa_stream_state_t       state = self->api.stream_get_state(stream);
+    if (! PA_STREAM_IS_GOOD(state)) {
+        pthread_mutex_lock(&self->state_mutex);
+        mon->dead = 1;
+        pthread_mutex_unlock(&self->state_mutex);
+    }
+}
+
+static int index_in_list(const uint32_t* list, size_t count, uint32_t index) {
+    for (size_t i = 0; i < count; ++i) {
+        if (list[i] == index) return 1;
+    }
+    return 0;
+}
+
+static void observer_reconcile_monitors_locked(ww_pulse_playback_observer_t* self) {
+    if (! self->context || ! observer_has_peak_api(self)) return;
+
+    for (;;) {
+        peak_monitor_t* victim = NULL;
+        pthread_mutex_lock(&self->state_mutex);
+        for (size_t i = 0; i < self->monitor_count; ++i) {
+            peak_monitor_t* mon = self->monitors[i];
+            if (mon->dead ||
+                ! index_in_list(self->resync_monitor_indices,
+                                self->resync_monitor_count,
+                                mon->sink_input_index)) {
+                victim                               = mon;
+                self->monitors[i]                    = self->monitors[self->monitor_count - 1u];
+                self->monitor_count                 -= 1u;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&self->state_mutex);
+        if (! victim) break;
+        peak_monitor_destroy_stream_locked(self, victim);
+    }
+
+    for (size_t i = 0; i < self->resync_monitor_count; ++i) {
+        const uint32_t target_index = self->resync_monitor_indices[i];
+        int            exists       = 0;
+        pthread_mutex_lock(&self->state_mutex);
+        for (size_t m = 0; m < self->monitor_count; ++m) {
+            if (self->monitors[m]->sink_input_index == target_index) {
+                exists = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&self->state_mutex);
+        if (exists) continue;
+
+        peak_monitor_t* mon = calloc(1, sizeof(*mon));
+        if (! mon) continue;
+        mon->owner            = self;
+        mon->sink_input_index = target_index;
+
+        const pa_sample_spec spec = {
+            .format   = PA_SAMPLE_FLOAT32NE,
+            .rate     = 25,
+            .channels = 1,
+        };
+        pa_stream* stream =
+            self->api.stream_new(self->context, "waywallen.daemon.peak", &spec, NULL);
+        if (! stream) {
+            free(mon);
+            continue;
+        }
+        mon->stream = stream;
+        if (self->api.stream_set_monitor_stream(stream, target_index) < 0) {
+            peak_monitor_destroy_stream_locked(self, mon);
+            continue;
+        }
+        self->api.stream_set_read_callback(stream, on_peak_read, mon);
+        self->api.stream_set_state_callback(stream, on_peak_state, mon);
+        const pa_buffer_attr attr = {
+            .maxlength = (uint32_t)-1,
+            .tlength   = (uint32_t)-1,
+            .prebuf    = (uint32_t)-1,
+            .minreq    = (uint32_t)-1,
+            .fragsize  = (uint32_t)sizeof(float),
+        };
+        const pa_stream_flags_t flags = PA_STREAM_DONT_MOVE | PA_STREAM_PEAK_DETECT |
+                                        PA_STREAM_ADJUST_LATENCY |
+                                        PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND;
+        if (self->api.stream_connect_record(stream, NULL, &attr, flags) < 0) {
+            peak_monitor_destroy_stream_locked(self, mon);
+            continue;
+        }
+
+        pthread_mutex_lock(&self->state_mutex);
+        if (self->monitor_count == self->monitor_capacity) {
+            const size_t next_cap =
+                self->monitor_capacity == 0 ? 8u : self->monitor_capacity * 2u;
+            peak_monitor_t** resized =
+                realloc(self->monitors, next_cap * sizeof(*self->monitors));
+            if (! resized) {
+                pthread_mutex_unlock(&self->state_mutex);
+                peak_monitor_destroy_stream_locked(self, mon);
+                continue;
+            }
+            self->monitors         = resized;
+            self->monitor_capacity = next_cap;
+        }
+        self->monitors[self->monitor_count++] = mon;
+        pthread_mutex_unlock(&self->state_mutex);
+    }
+}
+
+static int playback_resync_track_monitor(ww_pulse_playback_observer_t* self, uint32_t index,
+                                         int want_monitor) {
+    for (size_t i = 0; i < self->resync_monitor_count; ++i) {
+        if (self->resync_monitor_indices[i] == index) {
+            if (! want_monitor) {
+                self->resync_monitor_indices[i] =
+                    self->resync_monitor_indices[self->resync_monitor_count - 1u];
+                self->resync_monitor_count -= 1u;
+            }
+            return 0;
+        }
+    }
+    if (! want_monitor) return 0;
+    if (self->resync_monitor_count == self->resync_monitor_capacity) {
+        const size_t next_cap =
+            self->resync_monitor_capacity == 0 ? 16u : self->resync_monitor_capacity * 2u;
+        uint32_t* resized = realloc(self->resync_monitor_indices,
+                                    next_cap * sizeof(*self->resync_monitor_indices));
+        if (! resized) {
+            observer_set_failure(self, WW_PULSE_OUT_OF_MEMORY, "out of memory");
+            return -1;
+        }
+        self->resync_monitor_indices  = resized;
+        self->resync_monitor_capacity = next_cap;
+    }
+    self->resync_monitor_indices[self->resync_monitor_count++] = index;
+    return 0;
+}
+
 static int playback_start_resync(ww_pulse_playback_observer_t* self);
 
 static void on_playback_info(pa_context* context, const pa_sink_input_info* info, int eol,
                              void* userdata) {
     (void)context;
     ww_pulse_playback_observer_t* self = userdata;
-    if (info &&
-        ww_pulse_playback_list_append(&self->resync_streams, info, self->api.proplist_gets) < 0) {
-        observer_set_failure(self, WW_PULSE_OUT_OF_MEMORY, "out of memory");
-        self->api.threaded_mainloop_signal(self->loop, 0);
-        return;
+    if (info) {
+        if (ww_pulse_playback_list_append(&self->resync_streams, info, self->api.proplist_gets) < 0) {
+            observer_set_failure(self, WW_PULSE_OUT_OF_MEMORY, "out of memory");
+            self->api.threaded_mainloop_signal(self->loop, 0);
+            return;
+        }
+        const int want_monitor = ! playback_is_waywallen_renderer(self, info) &&
+                                 info->corked == 0 && info->mute == 0 &&
+                                 playback_has_nonzero_volume(info);
+        if (playback_resync_track_monitor(self, info->index, want_monitor) < 0) {
+            self->api.threaded_mainloop_signal(self->loop, 0);
+            return;
+        }
     }
     if (eol == 0) return;
 
@@ -802,6 +1043,8 @@ static void on_playback_info(pa_context* context, const pa_sink_input_info* info
     self->updated        = 1;
     self->initial_ready  = 1;
     pthread_mutex_unlock(&self->state_mutex);
+
+    observer_reconcile_monitors_locked(self);
     self->api.threaded_mainloop_signal(self->loop, 0);
 }
 
@@ -811,6 +1054,7 @@ static int playback_start_resync(ww_pulse_playback_observer_t* self) {
         return 0;
     }
     ww_pulse_playback_list_clear(&self->resync_streams);
+    self->resync_monitor_count = 0;
     self->resync_pending = 1;
     self->resync_dirty   = 0;
 
@@ -846,6 +1090,19 @@ static void on_playback_subscription(pa_context* context, pa_subscription_event_
 }
 
 static void playback_observer_destroy_locked(ww_pulse_playback_observer_t* self) {
+    pthread_mutex_lock(&self->state_mutex);
+    peak_monitor_t** old_monitors = self->monitors;
+    const size_t     old_count    = self->monitor_count;
+    self->monitors                = NULL;
+    self->monitor_count           = 0;
+    self->monitor_capacity        = 0;
+    pthread_mutex_unlock(&self->state_mutex);
+
+    for (size_t i = 0; i < old_count; ++i) {
+        peak_monitor_destroy_stream_locked(self, old_monitors[i]);
+    }
+    free(old_monitors);
+
     if (! self->context) return;
     self->api.context_set_subscribe_callback(self->context, NULL, NULL);
     self->api.context_set_state_callback(self->context, NULL, NULL);
@@ -972,6 +1229,7 @@ void ww_pulse_playback_observer_close(ww_pulse_playback_observer_t* self) {
     }
     ww_pulse_playback_list_clear(&self->streams);
     ww_pulse_playback_list_clear(&self->resync_streams);
+    free(self->resync_monitor_indices);
     pthread_mutex_destroy(&self->state_mutex);
     free(self);
 }
@@ -987,6 +1245,30 @@ int ww_pulse_playback_observer_take_snapshot(ww_pulse_playback_observer_t* self,
     }
     pthread_mutex_unlock(&self->state_mutex);
     return updated;
+}
+
+void ww_pulse_playback_observer_stream_audio_level(ww_pulse_playback_observer_t* self,
+                                                   uint32_t sink_input_index,
+                                                   int* has_audio_level, int* audible) {
+    if (has_audio_level) *has_audio_level = 0;
+    if (audible) *audible = 0;
+    if (! self) return;
+    const uint64_t now = observer_monotonic_now_ns();
+    pthread_mutex_lock(&self->state_mutex);
+    for (size_t m = 0; m < self->monitor_count; ++m) {
+        const peak_monitor_t* mon = self->monitors[m];
+        if (mon->sink_input_index == sink_input_index && ! mon->dead && mon->has_samples) {
+            if (has_audio_level) *has_audio_level = 1;
+            if (audible) {
+                *audible = (mon->last_audible_ns != 0 && now >= mon->last_audible_ns &&
+                            (now - mon->last_audible_ns) <= WW_PEAK_SILENCE_HOLD_NS)
+                               ? 1
+                               : 0;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&self->state_mutex);
 }
 
 int ww_pulse_playback_observer_failed(ww_pulse_playback_observer_t* self, char* error,

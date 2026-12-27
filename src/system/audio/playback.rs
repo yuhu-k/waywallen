@@ -130,6 +130,7 @@ fn has_external_playback_with(
         stream.corked == 0
             && stream.muted == 0
             && stream.has_nonzero_volume != 0
+            && (stream.has_audio_level == 0 || stream.audible != 0)
             && !renderer_owns(stream, ownership, &mut process_group_for)
             && !stream.info.excluded(exclusions)
     })
@@ -149,6 +150,34 @@ mod tests {
             has_nonzero_volume: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn uncorked_silent_stream_with_audio_level_is_ignored() {
+        let ownership = RendererProcessOwnershipSnapshot::from_process_groups([42]);
+        let mut chrome = stream(7);
+        chrome.has_audio_level = 1;
+        chrome.audible = 0;
+        assert!(!has_external_playback_with(
+            &[chrome],
+            &ownership,
+            &PlaybackExclusions::default(),
+            |_| Some(77)
+        ));
+    }
+
+    #[test]
+    fn uncorked_audible_stream_with_audio_level_is_external() {
+        let ownership = RendererProcessOwnershipSnapshot::from_process_groups([42]);
+        let mut chrome = stream(7);
+        chrome.has_audio_level = 1;
+        chrome.audible = 1;
+        assert!(has_external_playback_with(
+            &[chrome],
+            &ownership,
+            &PlaybackExclusions::default(),
+            |_| Some(77)
+        ));
     }
 
     #[test]
