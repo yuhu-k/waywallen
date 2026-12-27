@@ -1,0 +1,97 @@
+FROM registry.fedoraproject.org/fedora:45
+
+RUN dnf -y install dnf5-plugins && \
+    dnf -y copr enable l1oly/litocpp && \
+    dnf -y install \
+      lito \
+      clang \
+      lld \
+      gcc-c++ \
+      rust \
+      cargo \
+      cmake \
+      ninja-build \
+      pkgconf-pkg-config \
+      git \
+      gettext \
+      protobuf3-compiler \
+      protobuf3-devel \
+      qt6-qtbase-devel \
+      qt6-qtdeclarative-devel \
+      qt6-qtdeclarative-private-devel \
+      qt6-qtwebsockets-devel \
+      qt6-qtgrpc-devel \
+      qt6-qttools-devel \
+      vulkan-headers \
+      vulkan-loader-devel \
+      mesa-libgbm-devel \
+      libxml2-devel \
+      ffmpeg-free-devel && \
+    dnf clean all
+
+RUN dnf -y install \
+      pulseaudio-libs-devel \
+      openssl-devel \
+      qt6-qtshadertools-devel && \
+    dnf clean all
+
+RUN dnf -y install \
+      llvm \
+      clang-tools-extra && \
+    dnf clean all
+
+RUN dnf -y install \
+      libva-devel \
+      libjxl-devel \
+      libcurl-devel \
+      libdrm-devel \
+      lua-devel \
+      qt6-qtbase-private-devel \
+      qt6-qtsvg-devel && \
+    dnf clean all
+
+RUN dnf -y install glslang && dnf clean all
+
+RUN dnf -y install git-lfs && \
+    git lfs install --system && \
+    dnf clean all
+
+# v0.7+ Vui UI dependencies & latest lito (>= 0.8.16)
+RUN dnf -y upgrade lito && \
+    dnf -y install \
+      expat-devel \
+      fontconfig-devel \
+      freetype-devel \
+      harfbuzz-devel \
+      libicu-devel \
+      wayland-devel \
+      wayland-protocols-devel \
+      libX11-devel \
+      libXext-devel \
+      libXrender-devel \
+      libxcb-devel \
+      libxkbcommon-devel \
+      libxkbcommon-x11-devel \
+      libjpeg-turbo-devel \
+      libpng-devel \
+      dbus-devel && \
+    dnf clean all
+
+RUN dnf -y install llvm-devel clang-devel && dnf clean all
+
+# Install upstream-recommended LLVM 22.1.8 to avoid Clang 23.1.8 C++20 module crash with pmacro
+RUN dnf -y install curl xz tar && \
+    mkdir -p /opt/llvm-22 && \
+    curl -fL "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-Linux-X64.tar.xz" \
+      | tar -xJf - --strip-components=1 -C /opt/llvm-22 && \
+    dnf clean all
+
+ENV PATH="/opt/llvm-22/bin:${PATH}"
+ENV CC="/opt/llvm-22/bin/clang"
+ENV CXX="/opt/llvm-22/bin/clang++"
+
+# Use Fedora 45 native lld (LLVM 22 tarball's ld.lld links libxml2.so.2 which Fedora 45 replaced with libxml2.so.16)
+RUN ln -sfn /usr/bin/ld.lld /opt/llvm-22/bin/ld.lld && \
+    ln -sfn /usr/bin/lld /opt/llvm-22/bin/lld
+
+WORKDIR /src
