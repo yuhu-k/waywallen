@@ -61,6 +61,22 @@ export struct FilterLabels {
         rstd::unreachable();
     }
 
+    auto resolution(FilterResolutionTier value) const -> String {
+        switch (value) {
+        case FilterResolutionTier::Uhd4k:
+            return messages.resolution_4k();
+        case FilterResolutionTier::Qhd2k:
+            return messages.resolution_2k();
+        case FilterResolutionTier::Fhd1080p:
+            return messages.resolution_1080p();
+        case FilterResolutionTier::Below1080p:
+            return messages.resolution_below_1080p();
+        case FilterResolutionTier::Unknown:
+            return messages.resolution_unknown();
+        }
+        rstd::unreachable();
+    }
+
     auto type(ref<str> raw) const -> String {
         if (renderers && values) {
             auto translated =

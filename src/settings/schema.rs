@@ -1,7 +1,7 @@
 use super::*;
 use crate::catalog::query::{
     AspectRatio, FilterLogic, FilterPredicate, FilterRule, IntMatch, LogicOperator, StringMatch,
-    WallpaperOrientation,
+    WallpaperOrientation, WallpaperResolutionTier,
 };
 
 fn is_false(value: &bool) -> bool {
@@ -795,6 +795,15 @@ pub struct WallpaperFilterRuleState {
     pub orientation_filter: Option<WallpaperOrientationFilterState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aspect_ratio_filter: Option<WallpaperAspectRatioFilterState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_filter: Option<WallpaperResolutionFilterState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WallpaperResolutionFilterState {
+    pub value: i32,
+    pub exclude: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -923,6 +932,13 @@ impl WallpaperFilterState {
                             condition: IntMatch::from_code(filter.condition)?,
                         }
                     }
+                    12 => {
+                        let filter = rule.resolution_filter.as_ref()?;
+                        FilterPredicate::Resolution {
+                            value: WallpaperResolutionTier::from_code(filter.value)?,
+                            exclude: filter.exclude,
+                        }
+                    }
                     _ => return None,
                 };
                 Some(FilterRule {
@@ -1039,6 +1055,13 @@ impl WallpaperFilterState {
                                 width: value.width.get(),
                                 height: value.height.get(),
                                 condition: int_code(*condition),
+                            });
+                        }
+                        FilterPredicate::Resolution { value, exclude } => {
+                            state.r#type = 12;
+                            state.resolution_filter = Some(WallpaperResolutionFilterState {
+                                value: value.code(),
+                                exclude: *exclude,
                             });
                         }
                     }

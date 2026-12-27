@@ -124,6 +124,33 @@ impl AspectRatio {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum WallpaperResolutionTier {
+    Uhd4k = 1,
+    Qhd2k = 2,
+    Fhd1080p = 3,
+    Below1080p = 4,
+    Unknown = 5,
+}
+
+impl WallpaperResolutionTier {
+    pub fn from_code(value: i32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Uhd4k),
+            2 => Some(Self::Qhd2k),
+            3 => Some(Self::Fhd1080p),
+            4 => Some(Self::Below1080p),
+            5 => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterPredicate {
     Name {
@@ -153,6 +180,10 @@ pub enum FilterPredicate {
     AspectRatio {
         value: AspectRatio,
         condition: IntMatch,
+    },
+    Resolution {
+        value: WallpaperResolutionTier,
+        exclude: bool,
     },
     Size {
         value: i64,

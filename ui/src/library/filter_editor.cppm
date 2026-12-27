@@ -104,6 +104,8 @@ auto field_label(const tr::Messages &messages, FilterField field) -> String {
         return messages.field_orientation();
     case FilterField::AspectRatio:
         return messages.field_aspect_ratio();
+    case FilterField::Resolution:
+        return messages.field_resolution();
     case FilterField::Size:
         return messages.field_size();
     case FilterField::ContentRating:
@@ -168,6 +170,8 @@ auto conditions(FilterField field) -> slice<FilterCondition> {
 auto choice_label(const FilterRule &row, const FilterLabels &labels) -> String {
     if (row.field == FilterField::Orientation)
         return labels.orientation(row.orientation);
+    if (row.field == FilterField::Resolution)
+        return labels.resolution(row.resolution);
     if (row.field == FilterField::WallpaperType)
         return row.text.is_empty() ? labels.messages.select_type() : labels.type(row.text.as_str());
     return row.text.is_empty() ? labels.messages.select_rating() : labels.value(row.text.as_str());
@@ -201,6 +205,7 @@ auto menu_items(const FilterRule &rule, MenuKind menu, const FilterEditorOptions
                             F::Height,
                             F::Orientation,
                             F::AspectRatio,
+                            F::Resolution,
                             F::Size,
                             F::Tags,
                             F::ContentRating })
@@ -220,6 +225,12 @@ auto menu_items(const FilterRule &rule, MenuKind menu, const FilterEditorOptions
                          {},
                          i64(static_cast<int>(value)),
                          rule.orientation == value });
+    } else if (rule.field == F::Resolution) {
+        for (auto value : filter_resolution_tiers)
+            items.push({ labels.resolution(value),
+                         {},
+                         i64(static_cast<int>(value)),
+                         rule.resolution == value });
     } else {
         const bool types = rule.field == F::WallpaperType;
         const auto &source = types ? options.wallpaper_types : options.content_ratings;
@@ -269,6 +280,8 @@ auto rule_menu(const RuleMenu &menu, Draft current, FilterOptionsView options, F
                                         static_cast<FilterCondition>(number.to_primitive());
                                 } else if (row->field == FilterField::Orientation) {
                                     row->orientation = static_cast<FilterOrientation>(number.to_primitive());
+                                } else if (row->field == FilterField::Resolution) {
+                                    row->resolution = static_cast<FilterResolutionTier>(number.to_primitive());
                                 } else {
                                     row->text = text.clone();
                                 }

@@ -7,7 +7,7 @@ use sea_orm::{
 
 use crate::catalog::query::{
     AspectRatio, FilterLogic, FilterPredicate, FilterRule, IntMatch, LogicOperator, StringMatch,
-    WallpaperOrientation,
+    WallpaperOrientation, WallpaperResolutionTier,
 };
 
 use super::entities::item;
@@ -148,6 +148,9 @@ pub fn wallpaper_filter_to_condition(filter: &FilterRule) -> Option<Condition> {
         FilterPredicate::AspectRatio { value, condition } => {
             Some(aspect_ratio_condition(*value, *condition))
         }
+        FilterPredicate::Resolution { value, exclude } => {
+            Some(resolution_condition(*value, *exclude))
+        }
         FilterPredicate::Size { value, condition } => int_condition_to_condition(
             || Expr::col((item::Entity, item::Column::Size)),
             *condition,
@@ -216,6 +219,32 @@ fn aspect_ratio_condition(value: AspectRatio, condition: IntMatch) -> Condition 
         IntMatch::Greater => difference.gt(upper),
         IntMatch::GreaterEqual => difference.gte(lower),
     })
+}
+
+fn resolution_condition(value: WallpaperResolutionTier, exclude: bool) -> Condition {
+    let width = Expr::col((item::Entity, item::Column::Width));
+    let height = Expr::col((item::Entity, item::Column::Height));
+    let known = known_dimensions();
+    let short_ge = |threshold: i32| {
+        Condition::all()
+            .add(width.clone().gte(threshold))
+            .add(height.clone().gte(threshold))
+    };
+    let short_lt = |threshold: i32| {
+        Condition::any()
+            .add(width.clone().lt(threshold))
+            .add(height.clone().lt(threshold))
+    };
+    let matches = match value {
+        WallpaperResolutionTier::Uhd4k => short_ge(2160),
+        WallpaperResolutionTier::Qhd2k => Condition::all().add(short_ge(1440)).add(short_lt(2160)),
+        WallpaperResolutionTier::Fhd1080p => {
+            Condition::all().add(short_ge(1080)).add(short_lt(1440))
+        }
+        WallpaperResolutionTier::Below1080p => short_lt(1080),
+        WallpaperResolutionTier::Unknown => return if exclude { known } else { known.not() },
+    };
+    known.add(if exclude { matches.not() } else { matches })
 }
 
 /// Tag-set membership. IS → has any of `values`; IS_NOT → has none of
@@ -523,6 +552,31 @@ mod tests {
             orient(Unknown, false).await,
             ["missing-height", "missing-width", "negative", "zero"]
         );
+    }
+
+    #[tokio::test]
+    async fn wallpaper_resolution_tier_classifies_short_edge() {
+        use WallpaperResolutionTier::*;
+        let db = dimensions(&[
+            ("4k-land", Some(3840), Some(2160)),
+            ("4k-port", Some(2160), Some(3840)),
+            ("2k-wide", Some(3440), Some(1440)),
+            ("1080p", Some(1920), Some(1080)),
+            ("720p", Some(1280), Some(720)),
+            ("dynamic", None, None),
+        ])
+        .await;
+        let res = |value, exclude| matching(&db, FilterPredicate::Resolution { value, exclude });
+        assert_eq!(res(Uhd4k, false).await, ["4k-land", "4k-port"]);
+        assert_eq!(res(Qhd2k, false).await, ["2k-wide"]);
+        assert_eq!(res(Fhd1080p, false).await, ["1080p"]);
+        assert_eq!(res(Below1080p, false).await, ["720p"]);
+        assert_eq!(res(Unknown, false).await, ["dynamic"]);
+        assert_eq!(
+            res(Unknown, true).await,
+            ["1080p", "2k-wide", "4k-land", "4k-port", "720p"]
+        );
+        assert_eq!(res(Uhd4k, true).await, ["1080p", "2k-wide", "720p"]);
     }
 
     #[tokio::test]

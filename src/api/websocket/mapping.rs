@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::query::{
     AspectRatio, FilterPredicate, FilterRule, IntMatch, StringMatch, WallpaperOrientation,
+    WallpaperResolutionTier,
 };
 
 pub(super) fn selection_from_request(
@@ -283,6 +284,15 @@ pub(super) fn filter_rule_from_pb(
                 condition: IntMatch::from_code(filter.condition)?,
             }
         }
+        pb::WallpaperFilterType::Resolution => {
+            let Payload::ResolutionFilter(filter) = rule.payload.as_ref()? else {
+                return None;
+            };
+            FilterPredicate::Resolution {
+                value: WallpaperResolutionTier::from_code(filter.value)?,
+                exclude: filter.exclude,
+            }
+        }
         pb::WallpaperFilterType::Unspecified => return None,
     };
     Some(FilterRule {
@@ -405,6 +415,13 @@ pub(super) fn filter_rule_to_pb(rule: &crate::catalog::FilterRule) -> pb::Wallpa
                 width: value.width.get(),
                 height: value.height.get(),
                 condition: int_code(*condition),
+            }),
+        ),
+        FilterPredicate::Resolution { value, exclude } => (
+            pb::WallpaperFilterType::Resolution as i32,
+            pb::wallpaper_filter_rule::Payload::ResolutionFilter(pb::WallpaperResolutionFilter {
+                value: value.code(),
+                exclude: *exclude,
             }),
         ),
     };

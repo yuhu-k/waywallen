@@ -16,6 +16,7 @@ enum class FilterField {
     Height,
     Orientation,
     AspectRatio,
+    Resolution,
     Size,
     ContentRating,
     Tags
@@ -53,6 +54,24 @@ inline constexpr FilterOrientation filter_orientations[] = {
 
 auto orientation_code(FilterOrientation value) -> i32;
 
+enum class FilterResolutionTier {
+    Uhd4k,
+    Qhd2k,
+    Fhd1080p,
+    Below1080p,
+    Unknown
+};
+
+inline constexpr FilterResolutionTier filter_resolution_tiers[] = {
+    FilterResolutionTier::Uhd4k,
+    FilterResolutionTier::Qhd2k,
+    FilterResolutionTier::Fhd1080p,
+    FilterResolutionTier::Below1080p,
+    FilterResolutionTier::Unknown,
+};
+
+auto resolution_tier_code(FilterResolutionTier value) -> i32;
+
 struct FilterAspectRatio {
     u32 width, height;
 
@@ -69,6 +88,7 @@ struct FilterRule {
     i64 number {};
     Vec<String> tags;
     FilterOrientation orientation { FilterOrientation::Landscape };
+    FilterResolutionTier resolution { FilterResolutionTier::Uhd4k };
 
     FilterRule(u64 key, i32 group, FilterField field = FilterField::Name)
         : key(key), group(group), field(field) {}
@@ -149,6 +169,7 @@ using Text = pb::E_StringCondition;
 using Number = pb::E_IntCondition;
 using Logic = pb::E_LogicOp;
 using Orientation = pb::E_WallpaperOrientation;
+using ResolutionTier = pb::E_WallpaperResolutionTier;
 constexpr WireCode<FilterField, Type> fields[] = {
     { FilterField::Name, Type::v_WALLPAPER_FILTER_TYPE_NAME },
     { FilterField::WallpaperType, Type::v_WALLPAPER_FILTER_TYPE_WP_TYPE },
@@ -157,6 +178,7 @@ constexpr WireCode<FilterField, Type> fields[] = {
     { FilterField::Height, Type::v_WALLPAPER_FILTER_TYPE_HEIGHT },
     { FilterField::Orientation, Type::v_WALLPAPER_FILTER_TYPE_ORIENTATION },
     { FilterField::AspectRatio, Type::v_WALLPAPER_FILTER_TYPE_ASPECT_RATIO },
+    { FilterField::Resolution, Type::v_WALLPAPER_FILTER_TYPE_RESOLUTION },
     { FilterField::Size, Type::v_WALLPAPER_FILTER_TYPE_SIZE },
     { FilterField::ContentRating, Type::v_WALLPAPER_FILTER_TYPE_CONTENT_RATING },
     { FilterField::Tags, Type::v_WALLPAPER_FILTER_TYPE_TAG },
@@ -166,6 +188,13 @@ constexpr WireCode<FilterOrientation, Orientation> orientations[] = {
     { FilterOrientation::Portrait, Orientation::v_WALLPAPER_ORIENTATION_PORTRAIT },
     { FilterOrientation::Square, Orientation::v_WALLPAPER_ORIENTATION_SQUARE },
     { FilterOrientation::Unknown, Orientation::v_WALLPAPER_ORIENTATION_UNKNOWN },
+};
+constexpr WireCode<FilterResolutionTier, ResolutionTier> resolution_tiers[] = {
+    { FilterResolutionTier::Uhd4k, ResolutionTier::v_WALLPAPER_RESOLUTION_TIER_4K },
+    { FilterResolutionTier::Qhd2k, ResolutionTier::v_WALLPAPER_RESOLUTION_TIER_2K },
+    { FilterResolutionTier::Fhd1080p, ResolutionTier::v_WALLPAPER_RESOLUTION_TIER_1080P },
+    { FilterResolutionTier::Below1080p, ResolutionTier::v_WALLPAPER_RESOLUTION_TIER_BELOW_1080P },
+    { FilterResolutionTier::Unknown, ResolutionTier::v_WALLPAPER_RESOLUTION_TIER_UNKNOWN },
 };
 constexpr WireCode<FilterCondition, Text> string_conditions[] = {
     { FilterCondition::Is, Text::v_STRING_CONDITION_IS },
@@ -207,6 +236,7 @@ enum class Kind {
     Number,
     Orientation,
     AspectRatio,
+    Resolution,
     Tags
 };
 
@@ -221,6 +251,8 @@ auto kind(FilterField field) -> Kind {
         return Kind::Orientation;
     case FilterField::AspectRatio:
         return Kind::AspectRatio;
+    case FilterField::Resolution:
+        return Kind::Resolution;
     case FilterField::Tags:
         return Kind::Tags;
     default:
@@ -236,6 +268,9 @@ auto rule_valid(const FilterRule &rule) -> bool {
                                        rule.condition == FilterCondition::NotEqual);
     if (rule.field == FilterField::Orientation)
         return write_code(rule.orientation, orientations) &&
+               (rule.condition == FilterCondition::Is || rule.condition == FilterCondition::IsNot);
+    if (rule.field == FilterField::Resolution)
+        return write_code(rule.resolution, resolution_tiers) &&
                (rule.condition == FilterCondition::Is || rule.condition == FilterCondition::IsNot);
     if (rule.field == FilterField::AspectRatio)
         return rule.aspect_ratio() && write_code(rule.condition, number_conditions);
@@ -262,6 +297,13 @@ auto decode_rule(const pb::M_WallpaperFilterRule &value, u64 key) -> Option<Filt
         const auto &data = *payload.as_aspect_ratio_filter();
         condition = read_code(data.f_condition, number_conditions);
         row.set_aspect_ratio(FilterAspectRatio { data.f_width, data.f_height });
+    } else if (type == Kind::Resolution && payload.is_resolution_filter()) {
+        const auto &data = *payload.as_resolution_filter();
+        const auto resolution = read_code(data.f_value, resolution_tiers);
+        if (!resolution)
+            return None();
+        row.resolution = *resolution;
+        condition = Some(data.f_exclude ? FilterCondition::IsNot : FilterCondition::Is);
     } else if (type == Kind::Number && payload.is_int_filter()) {
         const auto &data = *payload.as_int_filter();
         condition = read_code(data.f_condition, number_conditions);
@@ -322,6 +364,13 @@ auto encode_rule(const FilterRule &row) -> Box<pb::M_WallpaperFilterRule> {
         wire->o_payload = Some(Payload::make_aspect_ratio_filter(rstd::move(value)));
         break;
     }
+    case Kind::Resolution: {
+        auto value = Box<pb::M_WallpaperResolutionFilter>::make();
+        value->f_value = resolution_tier_code(row.resolution);
+        value->f_exclude = row.condition == FilterCondition::IsNot;
+        wire->o_payload = Some(Payload::make_resolution_filter(rstd::move(value)));
+        break;
+    }
     case Kind::Tags: {
         auto value = Box<pb::M_WallpaperTagFilter>::make();
         value->f_condition = write_code(row.condition, string_conditions).unwrap();
@@ -336,6 +385,10 @@ auto encode_rule(const FilterRule &row) -> Box<pb::M_WallpaperFilterRule> {
 
 auto orientation_code(FilterOrientation value) -> i32 {
     return write_code(value, orientations).unwrap();
+}
+
+auto resolution_tier_code(FilterResolutionTier value) -> i32 {
+    return write_code(value, resolution_tiers).unwrap();
 }
 
 void FilterRule::set_aspect_ratio(String input) {
@@ -365,6 +418,7 @@ auto FilterRule::clone() const -> FilterRule {
     copy.number = number;
     copy.tags = tags.clone();
     copy.orientation = orientation;
+    copy.resolution = resolution;
     copy.ratio_text_ = ratio_text_.clone();
     copy.ratio_ = ratio_;
     return copy;
@@ -380,6 +434,8 @@ bool FilterRule::operator==(const FilterRule &rhs) const {
         return number == rhs.number;
     case Kind::Orientation:
         return orientation == rhs.orientation;
+    case Kind::Resolution:
+        return resolution == rhs.resolution;
     case Kind::AspectRatio:
         if (ratio_ && rhs.ratio_)
             return *ratio_ == *rhs.ratio_;
